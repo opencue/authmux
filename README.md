@@ -274,3 +274,12 @@ Notes:
 - Requires Node 18+.
 - Running bare `authmux` shows the help screen and also displays an update notice when a newer npm release is available.
 - Running bare `authmux` now prompts to install updates immediately when a newer npm release is available (`[Y/n]`, Enter defaults to yes).
+
+## Star History
+
+<a href="https://github.com/opencue/authmux/stargazers">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=opencue/authmux&amp;type=Date&amp;theme=dark">
+    <img alt="GitHub Star History for opencue/authmux" src="https://api.star-history.com/svg?repos=opencue/authmux&amp;type=Date">
+  </picture>
+</a>
