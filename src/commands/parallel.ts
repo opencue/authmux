@@ -280,6 +280,39 @@ function atomicCopyAuthFile(source: string, destination: string): void {
   fs.renameSync(temp, destination);
 }
 
+function readLogin(dir: string): { accountUuid?: string; expiresAt: number } {
+  const read = (file: string) => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
+    } catch {
+      return undefined;
+    }
+  };
+  const expiresAt = read(".credentials.json")?.claudeAiOauth?.expiresAt;
+  return {
+    accountUuid: read(".claude.json")?.oauthAccount?.accountUuid,
+    expiresAt: typeof expiresAt === "number" ? expiresAt : 0,
+  };
+}
+
+/**
+ * Copies a session's login back to its profile. A refresh revokes the refresh
+ * token of every other copy, so when the profile already holds a newer login of
+ * the same account (cue publishes it there), the session's older one is dead:
+ * writing it back would log the account out.
+ */
+export function syncAuthFiles(sessionDir: string, profileDir: string): void {
+  const session = readLogin(sessionDir);
+  const profile = readLogin(profileDir);
+  const sameAccount = Boolean(session.accountUuid) && session.accountUuid === profile.accountUuid;
+  if (sameAccount && profile.expiresAt > session.expiresAt) {
+    const state = path.join(sessionDir, ".claude.json");
+    if (fs.existsSync(state)) atomicCopyAuthFile(state, path.join(profileDir, ".claude.json"));
+    return;
+  }
+  copyAuthFiles(sessionDir, profileDir);
+}
+
 function copyAuthFiles(fromDir: string, toDir: string): void {
   fs.mkdirSync(toDir, { recursive: true });
   for (const file of [".credentials.json", ".claude.json"]) {
@@ -523,7 +556,7 @@ function syncSessionAuthToProfile(
   try {
     const decision = shouldSyncSessionAuth(profileDir, sessionDir, initialIdentity);
     if (decision.status !== "synced") return decision;
-    copyAuthFiles(sessionDir, profileDir);
+    syncAuthFiles(sessionDir, profileDir);
     return { status: "synced" };
   } finally {
     releaseProfileSyncLock(lockDir);
