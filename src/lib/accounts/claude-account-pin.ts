@@ -53,15 +53,6 @@ export function pinAccount(profileDir: string, account: ClaudeAccount): void {
   writeJson(path.join(profileDir, PIN_FILE), account);
 }
 
-/** The profile's account: the recorded one, else the one it is signed in to (recorded now). */
-export function ensurePinnedAccount(profileDir: string): ClaudeAccount | undefined {
-  const pinned = readPinnedAccount(profileDir);
-  if (pinned) return pinned;
-  const current = readSignedInAccount(profileDir);
-  if (current) pinAccount(profileDir, current);
-  return current;
-}
-
 /** The account `dir` is signed in to, when that is not the expected one. */
 export function foreignAccount(dir: string, expected: ClaudeAccount | undefined): ClaudeAccount | undefined {
   const actual = readSignedInAccount(dir);
@@ -75,11 +66,14 @@ export function accountLabel(account: ClaudeAccount): string {
 /**
  * Makes `/login` inside a session preselect the profile's organization. It is
  * only a preselection (Claude Code enforces it from managed settings alone), so
- * a value the user set stays, and unreadable settings are left untouched.
+ * a value the user set stays, and unreadable settings are left untouched. A
+ * linked settings.json is the user's own file: replacing the link would lose
+ * what the session changes there.
  */
 export function preselectOrganization(sessionDir: string, account: ClaudeAccount | undefined): void {
   if (!account?.organizationUuid) return;
   const file = path.join(sessionDir, "settings.json");
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return;
   const settings = fs.existsSync(file) ? readJson(file) : {};
   if (!settings || settings.forceLoginOrgUUID !== undefined) return;
   writeJson(file, { ...settings, forceLoginOrgUUID: account.organizationUuid });

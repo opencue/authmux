@@ -20,16 +20,18 @@ function signIn(dir: string, account: string): void {
 }
 
 /** Runs the real command with a `claude` that signs in as `browserAccount`. */
-function runLogin(browserAccount: string, args: string[]) {
+function runLogin(browserAccount: string, args: string[], options: { sharedWith?: string; exit?: number } = {}) {
   const home = temp();
   const profile = path.join(home, ".claude-accounts", "work");
   signIn(profile, "right");
+  if (options.sharedWith) signIn(path.join(home, ".claude-accounts", options.sharedWith), "right");
   const bin = path.join(home, "bin");
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "claude"), `#!${process.execPath}
 const fs = require("node:fs"), path = require("node:path");
 const dir = process.env.CLAUDE_CONFIG_DIR, id = ${JSON.stringify(browserAccount)};
 fs.writeFileSync(path.join(${JSON.stringify(home)}, "args"), process.argv.slice(2).join(" "));
+if (${options.exit ?? 0}) process.exit(${options.exit ?? 0});
 fs.writeFileSync(path.join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { refreshToken: id } }));
 fs.writeFileSync(path.join(dir, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: id, emailAddress: id + "@example.com" } }));
 `, { mode: 0o755 });
@@ -42,7 +44,9 @@ fs.writeFileSync(path.join(dir, ".claude.json"), JSON.stringify({ oauthAccount: 
     output: `${result.stdout}${result.stderr}`.replace(/\s+/g, " "),
     account: read(profile, ".claude.json").oauthAccount.accountUuid as string,
     token: read(profile, ".credentials.json").claudeAiOauth.refreshToken as string,
-    pin: read(profile, ".authmux-account.json").accountUuid as string,
+    pin: fs.existsSync(path.join(profile, ".authmux-account.json"))
+      ? (read(profile, ".authmux-account.json").accountUuid as string)
+      : undefined,
     args: fs.readFileSync(path.join(home, "args"), "utf8"),
     backups: fs.existsSync(path.join(home, ".claude-accounts-backups"))
       ? fs.readdirSync(path.join(home, ".claude-accounts-backups"))
@@ -70,6 +74,19 @@ test("a login with the right account passes and offers its e-mail", posixOnly, (
   assert.deepEqual(run.backups, [], "no copy of the tokens stays behind");
 });
 
+test("a cancelled login leaves the profile as it was", posixOnly, () => {
+  const run = runLogin("wrong", [], { exit: 1 });
+  assert.notEqual(run.status, 0);
+  assert.deepEqual([run.account, run.token], ["right", "right"]);
+  assert.deepEqual(run.backups, []);
+});
+
+test("a profile that shares its account can be given its own without a switch", posixOnly, () => {
+  const run = runLogin("own", ["--fresh", "--require-distinct"], { sharedWith: "other" });
+  assert.equal(run.status, 0, run.output);
+  assert.deepEqual([run.account, run.pin], ["own", "own"]);
+});
+
 test("--switch-account moves the profile", posixOnly, () => {
   const run = runLogin("wrong", ["--fresh", "--switch-account"]);
   assert.equal(run.status, 0, run.output);
@@ -87,6 +104,11 @@ test("a session of another account is not copied back to the profile", () => {
   assert.match(wrongAccountReason(session, profile) ?? "", /wrong@example\.com.*right@example\.com/);
   signIn(session, "right");
   assert.equal(wrongAccountReason(session, profile), undefined);
+
+  // Signed in outside authmux: the profile's only live token must get back.
+  signIn(profile, "wrong");
+  signIn(session, "wrong");
+  assert.equal(wrongAccountReason(session, profile), undefined);
 });
 
 test("a session preselects the profile's organization and keeps the user's settings", () => {
@@ -98,6 +120,15 @@ test("a session preselects the profile's organization and keeps the user's setti
   fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ theme: "dark", forceLoginOrgUUID: "mine" }));
   preselectOrganization(dir, account);
   assert.deepEqual(read(dir, "settings.json"), { theme: "dark", forceLoginOrgUUID: "mine" });
+
+  const linked = temp();
+  fs.writeFileSync(path.join(linked, "mine.json"), "{}");
+  if (process.platform !== "win32") {
+    fs.symlinkSync(path.join(linked, "mine.json"), path.join(linked, "settings.json"));
+    preselectOrganization(linked, account);
+    assert.ok(fs.lstatSync(path.join(linked, "settings.json")).isSymbolicLink());
+    assert.equal(fs.readFileSync(path.join(linked, "mine.json"), "utf8"), "{}");
+  }
 
   fs.writeFileSync(path.join(dir, "settings.json"), "{ broken");
   preselectOrganization(dir, account);

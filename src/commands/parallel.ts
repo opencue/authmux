@@ -16,12 +16,12 @@ import {
 import { findRealClaudeBinary, needsWindowsCommandShell } from "../lib/claude-binary";
 import {
   accountLabel,
-  ensurePinnedAccount,
   foreignAccount,
   pinAccount,
   preselectOrganization,
   readPinnedAccount,
   readSignedInAccount,
+  type ClaudeAccount,
 } from "../lib/accounts/claude-account-pin";
 
 const CLAUDE_PARALLEL_DIR = path.join(os.homedir(), ".claude-accounts");
@@ -227,6 +227,11 @@ function snapshotProfileAuthFiles(name: string, reason: string): AuthBackup | un
   };
 }
 
+/** Drops an undo copy, so no second copy of the tokens stays behind. */
+function discardSnapshot(backup: AuthBackup | undefined): void {
+  if (backup) fs.rmSync(backup.dir, { recursive: true, force: true });
+}
+
 function restoreProfileAuthBackup(backup: AuthBackup | undefined): void {
   if (!backup) return;
 
@@ -323,11 +328,17 @@ function readLogin(dir: string): { accountUuid?: string; expiresAt: number } {
   };
 }
 
-/** Why a session's login must not become the profile's: it is another account's. */
+/**
+ * Why a session's login must not become the profile's: it is another account's.
+ * When the profile itself is signed in to the session's account, whatever the
+ * record says, the login goes back: a refresh revoked the profile's copy, and
+ * holding the new one here would log the profile out.
+ */
 export function wrongAccountReason(sessionDir: string, profileDir: string): string | undefined {
   const expected = readPinnedAccount(profileDir);
   const actual = foreignAccount(sessionDir, expected);
   if (!expected || !actual) return undefined;
+  if (readSignedInAccount(profileDir)?.accountUuid === actual.accountUuid) return undefined;
   return `the session is signed in as ${accountLabel(actual)}, but the profile belongs to ${accountLabel(expected)}`;
 }
 
@@ -560,9 +571,6 @@ function cleanupStaleSessions(maxAgeMs = numericEnv("AUTHMUX_PARALLEL_STALE_SESS
 }
 
 function shouldSyncSessionAuth(profileDir: string, sessionDir: string, initialIdentity: AuthIdentity): SyncResult {
-  const wrongAccount = wrongAccountReason(sessionDir, profileDir);
-  if (wrongAccount) return { status: "conflict", reason: wrongAccount };
-
   const sessionIdentity = readAuthIdentity(sessionDir);
   const profileIdentity = readAuthIdentity(profileDir);
 
@@ -576,6 +584,9 @@ function shouldSyncSessionAuth(profileDir: string, sessionDir: string, initialId
       reason: "canonical profile changed in another session",
     };
   }
+
+  const wrongAccount = wrongAccountReason(sessionDir, profileDir);
+  if (wrongAccount) return { status: "conflict", reason: wrongAccount };
 
   return { status: "synced" };
 }
@@ -635,6 +646,27 @@ function buildProfileEntries(profiles = getProfiles()): ParallelProfileEntry[] {
       claudeAccountDuplicateOf: duplicateOwner(claudeAccount.uuid, seenClaudeAccountUuids, p),
     };
   });
+}
+
+/**
+ * The account a profile belongs to: the recorded one, else the one it is signed
+ * in to, recorded now. An account that another profile holds too is not taken:
+ * one of the two is a mistaken login, and recording it would refuse the repair.
+ */
+function profileAccount(name: string): ClaudeAccount | undefined {
+  const dir = profileDirFor(name);
+  const pinned = readPinnedAccount(dir);
+  if (pinned) return pinned;
+
+  const credentialsStat = statFileIfPresent(credentialsPathForProfile(name));
+  const current = readSignedInAccount(dir);
+  if (!credentialsStat || !current || readClaudeAccountUuid(name, credentialsStat.mtimeMs).stale) return undefined;
+  const shared = getProfiles().some(
+    (other) => other !== name && readSignedInAccount(profileDirFor(other))?.accountUuid === current.accountUuid,
+  );
+  if (shared) return undefined;
+  pinAccount(dir, current);
+  return current;
 }
 
 export default class ClaudeParallel extends Command {
@@ -785,10 +817,14 @@ export default class ClaudeParallel extends Command {
       this.log(`  Config dir: ${dir}`);
     }
 
-    const expected = options.switchAccount ? undefined : ensurePinnedAccount(dir);
+    const expected = options.switchAccount ? undefined : profileAccount(name);
     const existingBackup = options.fresh
       ? backupProfileAuthFiles(name, "fresh-login")
       : snapshotProfileAuthFiles(name, "before-login");
+    const undoLogin = (): void => {
+      restoreProfileAuthBackup(existingBackup);
+      if (!options.fresh) discardSnapshot(existingBackup);
+    };
     if (options.fresh && existingBackup) {
       this.log(`Backed up existing Claude auth for "${name}" to ${existingBackup.dir}.`);
     }
@@ -799,7 +835,7 @@ export default class ClaudeParallel extends Command {
     // Claude Code takes it as the opening prompt; `auth login` is the real one.
     const claudeBin = findRealClaudeBinary();
     if (!claudeBin) {
-      restoreProfileAuthBackup(existingBackup);
+      undoLogin();
       this.error("`claude` CLI was not found in PATH. Install Claude Code first, then retry.");
     }
 
@@ -808,39 +844,41 @@ export default class ClaudeParallel extends Command {
     if (expected) {
       this.log(`"${name}" belongs to ${accountLabel(expected)}. Approve the login with that account in the browser.`);
     }
-    const loginArgs = ["auth", "login", ...(expected?.email ? ["--email", expected.email] : [])];
+    // cmd.exe would interpret special characters in the address.
+    const viaShell = needsWindowsCommandShell(claudeBin);
+    const loginArgs = ["auth", "login", ...(expected?.email && !viaShell ? ["--email", expected.email] : [])];
     const result = spawnSync(claudeBin, loginArgs, {
       stdio: "inherit",
       env: {
         ...process.env,
         CLAUDE_CONFIG_DIR: dir,
       },
-      shell: needsWindowsCommandShell(claudeBin),
+      shell: viaShell,
     });
 
     if (result.error) {
-      restoreProfileAuthBackup(existingBackup);
+      undoLogin();
       throw result.error;
     }
 
     if (result.status !== 0) {
-      restoreProfileAuthBackup(existingBackup);
+      undoLogin();
       this.error(`\`claude auth login\` failed with exit code ${result.status ?? "unknown"}.`);
     }
 
     const after = fs.statSync(credentialsPath, { throwIfNoEntry: false });
     if (!after) {
-      restoreProfileAuthBackup(existingBackup);
+      undoLogin();
       this.error(`Claude login completed but did not write ${credentialsPath}.`);
     }
 
     const wrong = foreignAccount(dir, expected);
     if (expected && wrong) {
       const wrongBackup = backupProfileAuthFiles(name, "wrong-account-login");
-      restoreProfileAuthBackup(existingBackup);
+      undoLogin();
       this.error(
         `You signed in as ${accountLabel(wrong)}, but "${name}" belongs to ${accountLabel(expected)}. ` +
-          `Nothing changed; that login was moved to ${wrongBackup?.dir ?? "a backup directory"}. ` +
+          `The profile keeps its previous login; the new one was moved to ${wrongBackup?.dir ?? "a backup directory"}. ` +
           `Switch account on claude.ai and try again, or run \`authmux parallel --login ${name} --fresh --switch-account\` ` +
           "if the profile should move to the new account.",
       );
@@ -850,6 +888,7 @@ export default class ClaudeParallel extends Command {
     const duplicateOwner = duplicateEntry?.credentialsDuplicateOf ?? duplicateEntry?.claudeAccountDuplicateOf;
     if (options.requireDistinct && duplicateOwner) {
       const duplicateBackup = backupProfileAuthFiles(name, "duplicate-login");
+      if (!options.fresh) undoLogin();
       this.error(
         `Claude login for "${name}" produced the same account as "${duplicateOwner}". ` +
           `The duplicate auth was moved to ${duplicateBackup?.dir ?? "a backup directory"}. ` +
@@ -860,8 +899,7 @@ export default class ClaudeParallel extends Command {
 
     const signedIn = readSignedInAccount(dir);
     if (signedIn) pinAccount(dir, signedIn);
-    // Only the undo copy: the profile kept its own files, so nothing is lost.
-    if (!options.fresh && existingBackup) fs.rmSync(existingBackup.dir, { recursive: true, force: true });
+    if (!options.fresh) discardSnapshot(existingBackup);
 
     const suffix = after.mtimeMs > before ? "refreshed" : "present";
     this.log(`Claude credentials ${suffix} for "${name}" at ${credentialsPath}.`);
@@ -1067,7 +1105,7 @@ export default class ClaudeParallel extends Command {
           status: "warn",
           message:
             `"${entry.name}" belongs to ${accountLabel(pinned)} but is signed in as ${accountLabel(foreign)}; ` +
-            `run \`authmux parallel --login ${entry.name} --fresh\`.`,
+            `run \`authmux parallel --login ${entry.name} --fresh\`, with \`--switch-account\` to keep the new account.`,
         });
       }
 
@@ -1167,7 +1205,7 @@ export default class ClaudeParallel extends Command {
     cleanupStaleSessions();
     const sessionDir = createProfileSessionDir(name);
     copyProfileToSession(profileDir, sessionDir);
-    preselectOrganization(sessionDir, ensurePinnedAccount(profileDir));
+    preselectOrganization(sessionDir, profileAccount(name));
     const initialIdentity = readAuthIdentity(sessionDir);
     let lastHashes = authFileHashes(sessionDir);
     let preserveSessionDir = false;

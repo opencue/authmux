@@ -385,8 +385,9 @@ test("parallel --run isolates live Claude sessions and syncs changed login crede
     });
     const newClaudeState = JSON.stringify({
       oauthAccount: {
-        accountUuid: "new-claude-account",
+        accountUuid: "old-claude-account",
       },
+      renewed: true,
     });
 
     await fsp.writeFile(path.join(accountDir, ".credentials.json"), oldCredentials);
@@ -437,6 +438,86 @@ test("parallel --run isolates live Claude sessions and syncs changed login crede
       assert.equal(credentialsStat.mode & 0o777, 0o600);
       assert.equal(claudeStateStat.mode & 0o777, 0o600);
     }
+  });
+});
+
+test("parallel --run keeps the profile when a session signs in to another account", { skip: SHELL_STUB_SKIP }, async () => {
+  await withSandbox(async (env) => {
+    const added = runCli(["parallel", "--add", "account2", "--json"], env);
+    assert.equal(added.status, 0, added.stderr);
+
+    const accountsDir = path.join(env.HOME as string, ".claude-accounts");
+    const accountDir = path.join(accountsDir, "account2");
+    const oldCredentials = JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "old-access-token",
+        refreshToken: "old-refresh-token",
+      },
+    });
+    const oldClaudeState = JSON.stringify({
+      oauthAccount: {
+        accountUuid: "old-claude-account",
+        organizationUuid: "old-org",
+      },
+    });
+    const newCredentials = JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "new-access-token",
+        refreshToken: "new-refresh-token",
+      },
+    });
+    const newClaudeState = JSON.stringify({
+      oauthAccount: {
+        accountUuid: "new-claude-account",
+      },
+    });
+
+    await fsp.writeFile(path.join(accountDir, ".credentials.json"), oldCredentials);
+    await fsp.writeFile(path.join(accountDir, ".claude.json"), oldClaudeState);
+
+    const fakeBin = path.join(env.HOME as string, "bin");
+    await fsp.mkdir(fakeBin, { recursive: true });
+    const seenConfigDir = path.join(env.HOME as string, "seen-config-dir.txt");
+    const fakeClaude = path.join(fakeBin, "claude");
+    await fsp.writeFile(
+      fakeClaude,
+      [
+        "#!/bin/sh",
+        "set -eu",
+        "test \"${1:-}\" = \"--probe-arg\"",
+        "test \"$CLAUDE_CONFIG_DIR\" != \"$CANONICAL_DIR\"",
+        "grep -q old-access-token \"$CLAUDE_CONFIG_DIR/.credentials.json\"",
+        "printf '%s' \"$CLAUDE_CONFIG_DIR\" > \"$SEEN_CONFIG_DIR\"",
+        `printf '%s' '${newCredentials}' > "$CLAUDE_CONFIG_DIR/.credentials.json"`,
+        `printf '%s' '${newClaudeState}' > "$CLAUDE_CONFIG_DIR/.claude.json"`,
+      ].join("\n") + "\n",
+    );
+    await fsp.chmod(fakeClaude, 0o755);
+
+    const run = runCli(
+      ["parallel", "--run", "account2", "--", "--probe-arg"],
+      {
+        ...env,
+        AUTHMUX_SKIP_CUE_LAUNCH: "1",
+        CANONICAL_DIR: accountDir,
+        PATH: `${fakeBin}${path.delimiter}${env.PATH ?? ""}`,
+        SEEN_CONFIG_DIR: seenConfigDir,
+      },
+    );
+    assert.equal(run.status, 0, run.stderr);
+
+    const seen = await fsp.readFile(seenConfigDir, "utf8");
+    assert.notEqual(seen, accountDir);
+    assert.ok(
+      seen.startsWith(path.join(env.HOME as string, ".claude-accounts-sessions", "account2")),
+      `expected session config dir, got ${seen}`,
+    );
+    assert.match(run.stderr, /the profile belongs to/);
+    assert.equal(await fsp.readFile(path.join(accountDir, ".credentials.json"), "utf8"), oldCredentials);
+    assert.equal(await fsp.readFile(path.join(accountDir, ".claude.json"), "utf8"), oldClaudeState);
+    assert.equal(await fsp.readFile(path.join(seen, ".credentials.json"), "utf8"), newCredentials);
+    const settings = JSON.parse(await fsp.readFile(path.join(seen, "settings.json"), "utf8"));
+    assert.equal(settings.forceLoginOrgUUID, "old-org");
   });
 });
 
