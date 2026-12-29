@@ -242,6 +242,7 @@ source ~/.bashrc
 authmux parallel --add <name>     # Create a new profile
 authmux parallel --login <name>   # Refresh Claude OAuth inside that profile
 authmux parallel --login <name> --fresh --require-distinct  # Reset stale Claude auth first and fail if it matches another profile
+authmux parallel --login <name> --fresh --switch-account    # Move the profile to a different Anthropic account
 authmux parallel --remove <name>  # Remove a profile
 authmux parallel --list           # List all profiles
 authmux parallel --sessions       # List per-session Claude config copies
@@ -257,7 +258,9 @@ Each profile gets its own config directory at `~/.claude-accounts/<name>`. Shell
 
 `authmux parallel --sessions` shows live and stale session copies under `~/.claude-accounts-sessions`, and `authmux parallel --clean-sessions` removes inactive stale copies. `authmux parallel --doctor` checks that wrappers use the session-isolated runner, profiles have credentials, duplicates are visible, and stale sessions can be cleaned. `authmux parallel --install` writes Bash/Zsh aliases or Fish autoload functions based on `$SHELL`. Login and logout commands bypass Cue so refreshed OAuth tokens are written back to the right account directory. Generated login wrappers use `authmux parallel --login <name> --fresh --require-distinct`, which backs up stale Claude auth first and rejects a login that resolves to another configured profile. Run profiles in separate terminal tabs or tmux panes for true parallel usage.
 
-`authmux parallel --list` warns when two profiles contain the same Claude credentials or the same fresh Claude OAuth account UUID. Those profiles are not independent: logging in or out of one can invalidate the other because Claude sees them as the same account session. Re-run `authmux parallel --login <name> --fresh --require-distinct` and choose a different Anthropic account for any profile that should have its own subscription/session. If `.claude.json` is older than the active credentials, Authmux marks it as `claudeAccountState=stale` and does not use that stale UUID for duplicate-account detection.
+Each profile remembers the Anthropic account it belongs to (`.authmux-account.json`: account, e-mail and organization id, no tokens). `--login` fills in that e-mail, and a login that lands on another account is undone with a message naming both; pass `--switch-account` when you do want to move the profile. Sessions start with that organization preselected for `/login`, and a session that was signed in to another account is not copied back over the profile's own login. A profile that shares its account with another one gets no record until it is logged in again. `--doctor` reports a profile that is signed in to the wrong account.
+
+`authmux parallel --list` warns when two profiles contain the same Claude credentials or the same fresh Claude OAuth account UUID. Those profiles are not independent: logging in or out of one can invalidate the other because Claude sees them as the same account session. Re-run `authmux parallel --login <name> --fresh --require-distinct --switch-account` and choose a different Anthropic account for any profile that should have its own subscription/session. If `.claude.json` is older than the active credentials, Authmux marks it as `claudeAccountState=stale` and does not use that stale UUID for duplicate-account detection.
 
 ### Notes
 
