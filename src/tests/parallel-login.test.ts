@@ -20,10 +20,14 @@ function signIn(dir: string, account: string): void {
 }
 
 /** Runs the real command with a `claude` that signs in as `browserAccount`. */
-function runLogin(browserAccount: string, args: string[], options: { sharedWith?: string; exit?: number } = {}) {
+function runLogin(browserAccount: string, args: string[], options: { sharedWith?: string; exit?: number; other?: string } = {}) {
   const home = temp();
   const profile = path.join(home, ".claude-accounts", "work");
   signIn(profile, "right");
+  // As cue leaves it: renewed tokens, an older state file.
+  const old = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(path.join(profile, ".claude.json"), old, old);
+  if (options.other) signIn(path.join(home, ".claude-accounts", "zz-other"), options.other);
   if (options.sharedWith) signIn(path.join(home, ".claude-accounts", options.sharedWith), "right");
   const bin = path.join(home, "bin");
   fs.mkdirSync(bin);
@@ -85,6 +89,13 @@ test("a profile that shares its account can be given its own without a switch", 
   const run = runLogin("own", ["--fresh", "--require-distinct"], { sharedWith: "other" });
   assert.equal(run.status, 0, run.output);
   assert.deepEqual([run.account, run.pin], ["own", "own"]);
+});
+
+test("a login on another profile's account is not recorded, a confirmed one is", posixOnly, () => {
+  const mistaken = runLogin("own", [], { sharedWith: "other", other: "own" });
+  assert.deepEqual([mistaken.status, mistaken.pin], [0, undefined], mistaken.output);
+  const confirmed = runLogin("right", [], { sharedWith: "other" });
+  assert.deepEqual([confirmed.status, confirmed.pin], [0, "right"], confirmed.output);
 });
 
 test("--switch-account moves the profile", posixOnly, () => {

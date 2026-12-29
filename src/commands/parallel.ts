@@ -648,23 +648,26 @@ function buildProfileEntries(profiles = getProfiles()): ParallelProfileEntry[] {
   });
 }
 
+function sharesAccount(name: string, account: ClaudeAccount): boolean {
+  return getProfiles().some(
+    (other) => other !== name && readSignedInAccount(profileDirFor(other))?.accountUuid === account.accountUuid,
+  );
+}
+
 /**
  * The account a profile belongs to: the recorded one, else the one it is signed
  * in to, recorded now. An account that another profile holds too is not taken:
  * one of the two is a mistaken login, and recording it would refuse the repair.
+ * File times say nothing here: cue renews the tokens alone, so `.claude.json`
+ * is normally the older file.
  */
 function profileAccount(name: string): ClaudeAccount | undefined {
   const dir = profileDirFor(name);
   const pinned = readPinnedAccount(dir);
   if (pinned) return pinned;
 
-  const credentialsStat = statFileIfPresent(credentialsPathForProfile(name));
   const current = readSignedInAccount(dir);
-  if (!credentialsStat || !current || readClaudeAccountUuid(name, credentialsStat.mtimeMs).stale) return undefined;
-  const shared = getProfiles().some(
-    (other) => other !== name && readSignedInAccount(profileDirFor(other))?.accountUuid === current.accountUuid,
-  );
-  if (shared) return undefined;
+  if (!current || !statFileIfPresent(credentialsPathForProfile(name)) || sharesAccount(name, current)) return undefined;
   pinAccount(dir, current);
   return current;
 }
@@ -818,6 +821,7 @@ export default class ClaudeParallel extends Command {
     }
 
     const expected = options.switchAccount ? undefined : profileAccount(name);
+    const previous = readSignedInAccount(dir);
     const existingBackup = options.fresh
       ? backupProfileAuthFiles(name, "fresh-login")
       : snapshotProfileAuthFiles(name, "before-login");
@@ -898,7 +902,14 @@ export default class ClaudeParallel extends Command {
     }
 
     const signedIn = readSignedInAccount(dir);
-    if (signedIn) pinAccount(dir, signedIn);
+    // Another profile's account is recorded only when it was clearly meant:
+    // asked for, or the one this profile already had.
+    if (
+      signedIn &&
+      (options.switchAccount || previous?.accountUuid === signedIn.accountUuid || !sharesAccount(name, signedIn))
+    ) {
+      pinAccount(dir, signedIn);
+    }
     if (!options.fresh) discardSnapshot(existingBackup);
 
     const suffix = after.mtimeMs > before ? "refreshed" : "present";
