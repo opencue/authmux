@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { wrongAccountReason } from "../commands/parallel";
-import { pinAccount, preselectOrganization } from "../lib/accounts/claude-account-pin";
+import { markOnboarded, pinAccount, preselectOrganization } from "../lib/accounts/claude-account-pin";
 
 const temp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), "authmux-login-"));
 const read = (dir: string, file: string) => JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
@@ -51,6 +51,7 @@ fs.writeFileSync(path.join(dir, ".claude.json"), JSON.stringify({ oauthAccount: 
     pin: fs.existsSync(path.join(profile, ".authmux-account.json"))
       ? (read(profile, ".authmux-account.json").accountUuid as string)
       : undefined,
+    onboarded: read(profile, ".claude.json").hasCompletedOnboarding as unknown,
     args: fs.readFileSync(path.join(home, "args"), "utf8"),
     backups: fs.existsSync(path.join(home, ".claude-accounts-backups"))
       ? fs.readdirSync(path.join(home, ".claude-accounts-backups"))
@@ -75,6 +76,7 @@ test("a login with the right account passes and offers its e-mail", posixOnly, (
   const run = runLogin("right", []);
   assert.equal(run.status, 0, run.output);
   assert.equal(run.args, "auth login --email right@example.com");
+  assert.equal(run.onboarded, true, "the first start must not ask for a theme");
   assert.deepEqual(run.backups, [], "no copy of the tokens stays behind");
 });
 
@@ -120,6 +122,23 @@ test("a session of another account is not copied back to the profile", () => {
   signIn(profile, "wrong");
   signIn(session, "wrong");
   assert.equal(wrongAccountReason(session, profile), undefined);
+});
+
+test("only a signed-in state file is marked as set up, and it keeps its time", () => {
+  const dir = temp();
+  signIn(dir, "right");
+  const file = path.join(dir, ".claude.json");
+  const old = new Date(1_700_000_000_000);
+  fs.utimesSync(file, old, old);
+  markOnboarded(dir);
+  assert.equal(read(dir, ".claude.json").hasCompletedOnboarding, true);
+  assert.equal(read(dir, ".claude.json").oauthAccount.accountUuid, "right");
+  assert.equal(fs.statSync(file).mtimeMs, old.getTime());
+
+  fs.writeFileSync(file, "{}");
+  markOnboarded(dir);
+  assert.deepEqual(read(dir, ".claude.json"), {});
+  markOnboarded(temp());
 });
 
 test("a session preselects the profile's organization and keeps the user's settings", () => {

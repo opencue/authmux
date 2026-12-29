@@ -78,3 +78,18 @@ export function preselectOrganization(sessionDir: string, account: ClaudeAccount
   if (!settings || settings.forceLoginOrgUUID !== undefined) return;
   writeJson(file, { ...settings, forceLoginOrgUUID: account.organizationUuid });
 }
+
+/**
+ * Marks a signed-in config dir as set up. `claude auth login` does not, so such
+ * a profile is asked for a theme on its first start, and tools that open Claude
+ * unattended stop there. The file keeps its time: it is compared with the
+ * credentials' to tell a stale state file.
+ */
+export function markOnboarded(dir: string): void {
+  const file = path.join(dir, ".claude.json");
+  const state = readJson(file);
+  if (!state?.oauthAccount || state.hasCompletedOnboarding !== undefined) return;
+  const { atime, mtime } = fs.statSync(file);
+  writeJson(file, { ...state, hasCompletedOnboarding: true });
+  fs.utimesSync(file, atime, mtime);
+}

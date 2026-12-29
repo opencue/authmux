@@ -17,6 +17,7 @@ import { findRealClaudeBinary, needsWindowsCommandShell } from "../lib/claude-bi
 import {
   accountLabel,
   foreignAccount,
+  markOnboarded,
   pinAccount,
   preselectOrganization,
   readPinnedAccount,
@@ -901,6 +902,7 @@ export default class ClaudeParallel extends Command {
       );
     }
 
+    markOnboarded(dir);
     const signedIn = readSignedInAccount(dir);
     // Another profile's account is recorded only when it was clearly meant:
     // asked for, or the one this profile already had.
@@ -1217,6 +1219,7 @@ export default class ClaudeParallel extends Command {
     const sessionDir = createProfileSessionDir(name);
     copyProfileToSession(profileDir, sessionDir);
     preselectOrganization(sessionDir, profileAccount(name));
+    markOnboarded(sessionDir);
     const initialIdentity = readAuthIdentity(sessionDir);
     let lastHashes = authFileHashes(sessionDir);
     let preserveSessionDir = false;
