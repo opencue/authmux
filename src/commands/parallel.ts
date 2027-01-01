@@ -3,6 +3,7 @@
 // manually using `json-envelope.ts` to keep the on-the-wire shape consistent
 // with BaseCommand commands.
 
+import { lightLauncher } from "../lib/parallel-waiter";
 import { Command, Flags } from "@oclif/core";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -614,6 +615,72 @@ function syncSessionAuthToProfile(
   }
 }
 
+type SessionSync = {
+  initialIdentity: AuthIdentity;
+  hashes: Record<string, string | undefined>;
+  preserve: boolean;
+};
+
+function syncChanges(
+  name: string, sessionDir: string, state: SessionSync, waitMs: number, warn: (message: string) => void,
+): SyncStatus {
+  const current = authFileHashes(sessionDir);
+  if (!authHashesChanged(new Map(Object.entries(state.hashes)), current)) return "unchanged";
+  const result = syncSessionAuthToProfile(name, profileDirFor(name), sessionDir, state.initialIdentity, { waitMs });
+  if (result.status === "synced") {
+    state.hashes = Object.fromEntries(current);
+  } else if (!state.preserve) {
+    state.preserve = true;
+    warn(
+      `Claude auth changes for "${name}" were not copied back because ${result.reason ?? "sync failed"}. ` +
+        `Kept this session copy at ${sessionDir} for recovery.`,
+    );
+  }
+  return result.status;
+}
+
+const SYNC_STATE = ".authmux-sync";
+function saveSessionSync(directory: string, state: SessionSync): void {
+  const file = path.join(directory, SYNC_STATE);
+  const data = JSON.stringify(state);
+  const checksum = createHash("sha256").update(data).digest("hex");
+  const temp = file + "." + process.pid;
+  fs.writeFileSync(temp, checksum + "\n" + data, { mode: 0o600, flag: "wx" });
+  fs.renameSync(temp, file);
+}
+
+// Private entry point for the waiter. Derive all destinations from the original
+// session path, never from the session's mutable checkpoint.
+if (require.main === module) {
+  const [, , mode, directory] = process.argv;
+  try {
+    // A profile may be nested, such as team/work.
+    const name = path.relative(CLAUDE_PARALLEL_SESSION_DIR, path.dirname(directory));
+    if ((mode !== "tick" && mode !== "flush" && mode !== "final") ||
+        !name || path.isAbsolute(name) || name.split(path.sep).includes("..") ||
+        sessionPidFromDirName(path.basename(directory)) !== process.ppid) throw new Error();
+    const raw = fs.readFileSync(path.join(directory, SYNC_STATE), "utf8");
+    const data = raw.slice(65);
+    if (raw.slice(0, 65) !== createHash("sha256").update(data).digest("hex") + "\n") throw new Error();
+    const state: SessionSync = JSON.parse(data);
+    if (!state.initialIdentity || !state.hashes || typeof state.preserve !== "boolean") throw new Error();
+    const final = mode === "final";
+    const status = syncChanges(name, directory, state,
+      mode === "tick" ? 0 : numericEnv("AUTHMUX_PARALLEL_SYNC_LOCK_WAIT_MS", DEFAULT_FINAL_LOCK_WAIT_MS),
+      message => console.error("Warning:", message));
+    if (final) {
+      if (!state.preserve) fs.rmSync(directory, { recursive: true, force: true });
+    } else {
+      saveSessionSync(directory, state);
+      // A held lock or changed profile can clear without another session write.
+      if (status === "locked" || status === "conflict") process.exitCode = 2;
+    }
+  } catch {
+    // Never log a parse error containing checkpoint contents.
+    process.exitCode = 1;
+  }
+}
+
 function duplicateOwner<T extends string | undefined>(
   value: T,
   seen: Map<string, string>,
@@ -1220,38 +1287,26 @@ export default class ClaudeParallel extends Command {
     copyProfileToSession(profileDir, sessionDir);
     preselectOrganization(sessionDir, profileAccount(name));
     markOnboarded(sessionDir);
-    const initialIdentity = readAuthIdentity(sessionDir);
-    let lastHashes = authFileHashes(sessionDir);
-    let preserveSessionDir = false;
-    let warnedSyncProblem = false;
+    const state: SessionSync = {
+      initialIdentity: readAuthIdentity(sessionDir),
+      hashes: Object.fromEntries(authFileHashes(sessionDir)),
+      preserve: false,
+    };
     const cueProfile = options.cueProfile ?? readCueProfile(name) ?? DEFAULT_CUE_PROFILE;
     const launch = this.resolveLaunchCommand(cueProfile, options.args);
-
-    const warnSyncProblem = (result: SyncResult): void => {
-      if (result.status !== "conflict" && result.status !== "locked") return;
-      preserveSessionDir = true;
-      if (warnedSyncProblem) return;
-      warnedSyncProblem = true;
-      this.warn(
-        `Claude auth changes for "${name}" were not copied back because ${result.reason ?? "sync failed"}. ` +
-          `Kept this session copy at ${sessionDir} for recovery.`,
-      );
-    };
-
-    const syncIfChanged = (waitMs: number): SyncResult => {
-      const currentHashes = authFileHashes(sessionDir);
-      if (!authHashesChanged(lastHashes, currentHashes)) {
-        return { status: "unchanged" };
+    const exec = lightLauncher();
+    if (exec) {
+      try {
+        saveSessionSync(sessionDir, state);
+        exec([process.execPath, __filename, sessionDir, String(SESSION_SYNC_INTERVAL_MS / 1000),
+          launch.command, ...launch.args]);
+      } catch {
+        // If handoff preparation fails, the original launcher still owns the session.
       }
-      const result = syncSessionAuthToProfile(name, profileDir, sessionDir, initialIdentity, { waitMs });
-      if (result.status === "synced") {
-        lastHashes = currentHashes;
-        return result;
-      }
-      warnSyncProblem(result);
-      return result;
-    };
+    }
 
+    const syncIfChanged = (waitMs: number) =>
+      syncChanges(name, sessionDir, state, waitMs, message => this.warn(message));
     let interval: NodeJS.Timeout | undefined;
     try {
       const child = spawn(launch.command, launch.args, {
@@ -1284,7 +1339,7 @@ export default class ClaudeParallel extends Command {
       throw error;
     } finally {
       if (interval) clearInterval(interval);
-      if (!preserveSessionDir) {
+      if (!state.preserve) {
         fs.rmSync(sessionDir, { recursive: true, force: true });
       }
     }
