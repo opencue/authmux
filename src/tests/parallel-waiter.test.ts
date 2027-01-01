@@ -19,6 +19,7 @@ login() {
 trap 'login closed; exit 23' HUP TERM
 echo "$dir" > "$HOME/session"
 echo $$ > "$HOME/ready"
+[ -z "$IGNORE_HUP" ] || trap 'echo hup > "$HOME/hup"' HUP
 while [ ! -f "$HOME/action-$$" ]; do sleep .05; done
 case "$(cat "$HOME/action-$$")" in
   die) kill -KILL $$ ;;
@@ -35,10 +36,10 @@ async function until(predicate: () => boolean, info: () => string) {
   assert.fail("Timed out. " + info());
 }
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, name = "work", extra: Record<string, string> = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "authmux-waiter-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const profile = path.join(home, ".claude-accounts", "work");
+  const profile = path.join(home, ".claude-accounts", name);
   fs.mkdirSync(profile, { recursive: true });
   const credentials = path.join(profile, ".credentials.json");
   fs.writeFileSync(credentials, '{"claudeAiOauth":{"refreshToken":"initial"}}');
@@ -47,8 +48,8 @@ function fixture(t: TestContext) {
   const token = () => JSON.parse(fs.readFileSync(credentials, "utf8")).claudeAiOauth.refreshToken;
 
   function start(light = true, search = home + ":" + process.env.PATH) {
-    const child = spawn(process.execPath, [path.resolve(__dirname, "../index.js"), "parallel", "--run", "work"], {
-      env: { ...process.env, HOME: home, PATH: search, AUTHMUX_SKIP_CUE_LAUNCH: "1",
+    const child = spawn(process.execPath, [path.resolve(__dirname, "../index.js"), "parallel", "--run", name], {
+      env: { ...process.env, ...extra,HOME: home, PATH: search, AUTHMUX_SKIP_CUE_LAUNCH: "1",
         AUTHMUX_PARALLEL_LIGHT: light ? "1" : "0", AUTHMUX_PARALLEL_SYNC_LOCK_WAIT_MS: "50" },
       timeout: 20000,
     });
@@ -110,6 +111,29 @@ for (const signal of ["SIGHUP", "SIGTERM"] as const) {
     assert.ok(!fs.existsSync(dir));
   });
 }
+
+test("a later TERM reaches an agent that handled HUP and went on", { skip }, async t => {
+  const { home, start } = fixture(t, "work", { IGNORE_HUP: "1" });
+  const run = start();
+  // "ready" comes just before the trap; wait for the loop behind it.
+  await run.ready();
+  await sleep(500);
+  run.child.kill("SIGHUP");
+  await until(() => fs.existsSync(path.join(home, "hup")), run.output);
+  assert.equal(run.child.exitCode, null, run.output());
+  run.child.kill("SIGTERM");
+  assert.equal(await run.done, 23, run.output());
+});
+
+test("a nested profile name syncs too", { skip }, async t => {
+  const { start, token } = fixture(t, "team/work");
+  const run = start();
+  const { dir } = await run.ready();
+  run.finish("exit");
+  assert.equal(await run.done, 37, run.output());
+  assert.equal(token(), "final");
+  assert.ok(!fs.existsSync(dir));
+});
 
 for (const problem of ["missing", "damaged", "locked"]) {
   test(`parallel --run keeps the session when ${problem}`, { skip }, async t => {

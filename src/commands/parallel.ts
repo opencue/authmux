@@ -654,9 +654,10 @@ function saveSessionSync(directory: string, state: SessionSync): void {
 if (require.main === module) {
   const [, , mode, directory] = process.argv;
   try {
-    const name = path.basename(path.dirname(directory));
+    // A profile may be nested, such as team/work.
+    const name = path.relative(CLAUDE_PARALLEL_SESSION_DIR, path.dirname(directory));
     if ((mode !== "tick" && mode !== "flush" && mode !== "final") ||
-        path.dirname(directory) !== path.join(CLAUDE_PARALLEL_SESSION_DIR, name) ||
+        !name || path.isAbsolute(name) || name.split(path.sep).includes("..") ||
         sessionPidFromDirName(path.basename(directory)) !== process.ppid) throw new Error();
     const raw = fs.readFileSync(path.join(directory, SYNC_STATE), "utf8");
     const data = raw.slice(65);

@@ -13,10 +13,9 @@ if sys.platform == "linux":
     except OSError:
         pass
 
-closing = 0
+closing = []
 def shutdown(sig, frame):
-    global closing
-    closing = sig
+    closing.append(sig)
 
 signal.signal(signal.SIGINT, lambda *_: None)
 signal.signal(signal.SIGHUP, shutdown)
@@ -54,7 +53,6 @@ def run():
         return 1
 
     check = time.monotonic() + interval
-    forwarded = False
     while True:
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
@@ -66,13 +64,12 @@ def run():
                 return 2
             return os.WEXITSTATUS(status)
         now = time.monotonic()
-        if closing and not forwarded:
+        if closing:
             try:
-                os.kill(pid, closing)
+                os.kill(pid, closing.pop(0))
                 os.kill(pid, signal.SIGCONT)
             except ProcessLookupError:
                 pass
-            forwarded = True
             # A child may handle or ignore shutdown. Flush now without deleting
             # its working directory, then sync again after it actually exits.
             sync("flush")
