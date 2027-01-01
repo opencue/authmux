@@ -10,7 +10,7 @@ const pkg = require(path.join(root, "package.json"));
 const workflowPath = path.join(root, ".github", "workflows", "release.yml");
 
 test("package metadata identifies the canonical Authmux repository", () => {
-  assert.equal(pkg.version, "0.1.27");
+  assert.equal(pkg.version, "0.1.28");
   assert.equal(pkg.repository.url, "git+https://github.com/opencue/authmux.git");
   assert.equal(pkg.bugs.url, "https://github.com/opencue/authmux/issues");
   assert.equal(pkg.homepage, "https://github.com/opencue/authmux#readme");
