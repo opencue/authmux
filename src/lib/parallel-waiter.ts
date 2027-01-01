@@ -35,7 +35,8 @@ def snapshot():
 
 def sync(mode):
     try:
-        pid = os.posix_spawn(node, [node, helper, mode, directory], os.environ)
+        # A group of its own: Ctrl-C is for the agent and must not stop a sync that holds the lock.
+        pid = os.posix_spawn(node, [node, helper, mode, directory], os.environ, setpgroup=0)
         return os.waitpid(pid, 0)[1] == 0
     except OSError:
         return False
@@ -53,6 +54,7 @@ def run():
         return 1
 
     check = time.monotonic() + interval
+    failed, pause, retry = None, interval, 0
     while True:
         done, status = os.waitpid(pid, os.WNOHANG)
         if done:
@@ -76,8 +78,15 @@ def run():
         if now >= check:
             check = now + interval
             current = snapshot()
-            if current != previous and sync("tick"):
-                previous = current
+            if current != failed:
+                failed, pause, retry = None, interval, 0
+            if current != previous and now >= retry:
+                if sync("tick"):
+                    previous = current
+                else:
+                    # A lock clears soon, a conflict may stay for the whole session.
+                    failed, pause = current, min(pause * 2, 60)
+                    retry = time.monotonic() + pause
         time.sleep(0.2)
 
 try:
