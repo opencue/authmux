@@ -18,6 +18,8 @@ def shutdown(sig, frame):
     closing.append(sig)
 
 signal.signal(signal.SIGINT, lambda *_: None)
+# Inherited by the sync, so that "stty tostop" cannot stop it while it warns.
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
 signal.signal(signal.SIGHUP, shutdown)
 signal.signal(signal.SIGTERM, shutdown)
 
@@ -45,7 +47,7 @@ def run():
     previous = snapshot()
     try:
         pid = os.posix_spawnp(command, sys.argv[5:], dict(os.environ, CLAUDE_CONFIG_DIR=directory),
-                              setsigdef=(signal.SIGPIPE,))
+                              setsigdef=(signal.SIGPIPE, signal.SIGTTOU))
     except FileNotFoundError:
         print("Error: \x60" + command + "\x60 was not found in PATH.", file=sys.stderr)
         return 2
